@@ -30,7 +30,7 @@ const TOO_SHORT: f32 = 0.35;
 pub enum PillAction {
     OpenMicSettings,
     OpenAccessibilitySettings,
-    OpenGroqSettings,
+    OpenEngine,
 }
 
 pub enum Phase {
@@ -58,8 +58,8 @@ pub enum GroqKey {
     Missing,
     /// Saved, shown masked.
     Saved(String),
-    /// Saved, but Groq refused it during dictation.
-    Rejected(String),
+    /// Saved, but Groq refused it during dictation, and why.
+    Rejected(String, groq::KeyProblem),
 }
 
 pub enum DownloadState {
@@ -292,11 +292,14 @@ impl Vox {
 
     fn listen(&mut self, cx: &mut Context<Self>) {
         self.run += 1;
+        // Models and helpers can vanish while Vox runs (a deleted folder, a
+        // broken symlink); a few stats keep the chosen model honest.
+        self.local = Local::discover();
         if self.settings.avenue == Avenue::Cloud
-            && matches!(self.groq, GroqKey::Rejected(_))
+            && let GroqKey::Rejected(_, problem) = self.groq
             && !(self.settings.fallback && self.ready(Avenue::Local))
         {
-            return self.fail_with_action(groq::REJECTED_KEY.into(), PillAction::OpenGroqSettings, cx);
+            return self.fail_with_action(problem.short().into(), PillAction::OpenEngine, cx);
         }
         self.pressed_at = Instant::now();
         self.listening_since = Instant::now();
@@ -389,7 +392,10 @@ impl Vox {
         }
         let preload = self.preload.take();
         let key_revision = self.groq_key_revision;
-        let key_rejected = matches!(self.groq, GroqKey::Rejected(_));
+        let key_rejected = match self.groq {
+            GroqKey::Rejected(_, problem) => Some(problem),
+            _ => None,
+        };
         cx.spawn(async move |this, cx| {
             let seconds = clip.seconds;
             let (dictation, wav) = cx
@@ -426,9 +432,12 @@ impl Vox {
         }
         self.work_cancel = None;
         let same_key = key_revision == self.groq_key_revision;
-        let groq_key_rejected = same_key && dictation.groq_key_rejected;
-        if groq_key_rejected && let GroqKey::Saved(masked) = &self.groq {
-            self.groq = GroqKey::Rejected(masked.clone());
+        let key_problem = dictation.groq_key_rejected.filter(|_| same_key);
+        let groq_key_rejected = key_problem.is_some();
+        if let Some(problem) = key_problem
+            && let GroqKey::Saved(masked) = &self.groq
+        {
+            self.groq = GroqKey::Rejected(masked.clone(), problem);
             self.groq_usage.clear();
             self.last_usage_sig = [None, None];
         }
@@ -442,8 +451,8 @@ impl Vox {
         };
         let outcome = match dictation.outcome {
             Ok(outcome) => outcome,
-            Err(e) if groq_key_rejected => {
-                return self.fail_with_action(e, PillAction::OpenGroqSettings, cx);
+            Err(e) if groq_key_rejected || points_to_engine(&e) => {
+                return self.fail_with_action(e, PillAction::OpenEngine, cx);
             }
             Err(e) => return self.fail(e, cx),
         };
@@ -584,7 +593,7 @@ impl Vox {
         match action {
             PillAction::OpenMicSettings => paste::open_microphone_settings(),
             PillAction::OpenAccessibilitySettings => paste::open_accessibility_settings(),
-            PillAction::OpenGroqSettings => cx.defer(crate::show_engine),
+            PillAction::OpenEngine => cx.defer(crate::show_engine),
         }
         self.rest(cx);
     }
@@ -900,9 +909,7 @@ impl Vox {
             let saved = cx
                 .background_spawn(async move {
                     groq::check(&pasted).map_err(|error| match error {
-                        groq::Error::RejectedKey => {
-                            "Groq didn’t accept this key. Copy a current key and try again.".to_string()
-                        }
+                        groq::Error::RejectedKey(problem) => problem.on_paste().to_string(),
                         groq::Error::RateLimited { message, .. } | groq::Error::Other(message) => {
                             message
                         }
@@ -972,6 +979,11 @@ impl Vox {
         self.history.clear();
         cx.notify();
     }
+}
+
+/// A failure the Engine page can fix, so the pill offers to open it.
+fn points_to_engine(message: &str) -> bool {
+    message.contains("Engine")
 }
 
 /// The state, from anywhere on the main thread.

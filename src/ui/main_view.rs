@@ -474,18 +474,23 @@ impl MainView {
                     .on_click(select)
             })
         };
-        let (speech, speech_icon, cleanup, cleanup_icon) = match chosen {
+        let (speech, speech_icon, cleanup) = match chosen {
             Avenue::Local => {
                 // What answers, which is not the chosen one until it is ready.
                 let model = vox.active_model().unwrap_or(vox.settings.local_model);
+                let groq_ready = vox.settings.fallback && matches!(vox.groq, GroqKey::Saved(_));
+                let cleanup = if vox.local.can_tidy() {
+                    Some(("S1-mini", Icon::Superwhisper))
+                } else {
+                    groq_ready.then_some(("Qwen on Groq", Icon::Qwen))
+                };
                 (
                     format!("{} · {}", model.family().label(), models::spec(model).variant),
                     family_icon(model.family()),
-                    "S1-mini",
-                    Icon::Superwhisper,
+                    cleanup,
                 )
             }
-            Avenue::Cloud => (Family::Whisper.label().to_string(), Icon::OpenAi, "Qwen", Icon::Qwen),
+            Avenue::Cloud => (Family::Whisper.label().to_string(), Icon::OpenAi, Some(("Qwen", Icon::Qwen))),
         };
         div()
             .flex()
@@ -511,8 +516,8 @@ impl MainView {
                     .text_color(t.soft)
                     .child(speech_icon.render(14., t.soft))
                     .child(speech)
-                    .when(vox.settings.tidy, |models| {
-                        models.child("+").child(cleanup_icon.render(16., t.soft)).child(cleanup)
+                    .when_some(cleanup.filter(|_| vox.settings.tidy), |models, (cleanup, icon)| {
+                        models.child("+").child(icon.render(16., t.soft)).child(cleanup)
                     }),
             )
     }
@@ -827,7 +832,7 @@ impl MainView {
                         )
                         .child(if avenue == Avenue::Cloud && vox.groq == GroqKey::Missing {
                             self.key_button(t, "Paste key", true, !active, cx).into_any_element()
-                        } else if avenue == Avenue::Cloud && matches!(vox.groq, GroqKey::Rejected(_)) {
+                        } else if avenue == Avenue::Cloud && matches!(vox.groq, GroqKey::Rejected(..)) {
                             self.key_button(t, "Replace key", true, false, cx).into_any_element()
                         } else if avenue == Avenue::Cloud && vox.groq == GroqKey::Loading {
                             div().into_any_element()
@@ -948,7 +953,7 @@ impl MainView {
                     .child(div().flex_1().text_size(px(13.)).text_color(t.soft).child(format!("Groq key {masked}")))
                     .child(self.key_button(t, "Replace key", false, false, cx))
                     .children((!vox.checking_groq_key).then(remove)),
-                GroqKey::Rejected(masked) => div()
+                GroqKey::Rejected(masked, problem) => div()
                     .flex()
                     .items_start()
                     .gap(px(8.))
@@ -958,8 +963,8 @@ impl MainView {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Key {masked} rejected")))
-                            .child(small(t, inner - 86., "It may have expired or been revoked. Copy a new key from console.groq.com/keys.".into())),
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Key {masked} {}", problem.status())))
+                            .child(small(t, inner - 86., problem.advice().into())),
                     )
                     .children((!vox.checking_groq_key).then(remove)),
             });
@@ -1629,6 +1634,11 @@ impl MainView {
         const LABEL: f32 = 74.;
         const OUTSET: f32 = 10.;
         const TRIGGER: f32 = 28.;
+        // Menu placement: the gap to the trigger, the margin kept from the
+        // window's edge, and the height the menu wants (chrome + a short list).
+        const GAP: f32 = 4.;
+        const MARGIN: f32 = 12.;
+        const MENU_MIN_H: f32 = MENU_CHROME_H + 196.;
         let wide = inner - LABEL;
         let trigger = div()
             .id("model-trigger")
@@ -1687,9 +1697,18 @@ impl MainView {
             };
             trigger.bg(fill).opacity(1. - 0.18 * press)
         });
-        let menu_at = {
+        // Open below the trigger, or above it when there's more room there,
+        // and never over the trigger itself. Left to `anchored`, a flip turns
+        // around the point under the trigger and covers it.
+        let (menu_corner, menu_at, menu_room) = {
             let at = self.trigger_bounds.get();
-            point(at.left(), at.bottom() + px(4.))
+            let below = self.height - f32::from(at.bottom()) - GAP - MARGIN;
+            let above = f32::from(at.top()) - GAP - MARGIN;
+            if below >= MENU_MIN_H || below >= above {
+                (Corner::TopLeft, point(at.left(), at.bottom() + px(GAP)), below)
+            } else {
+                (Corner::BottomLeft, point(at.left(), at.top() - px(GAP)), above)
+            }
         };
         div()
             .flex()
@@ -1707,9 +1726,10 @@ impl MainView {
                     .when(open, |d| {
                         d.child(deferred(
                             anchored()
-                                .anchor(Corner::TopLeft)
+                                .anchor(menu_corner)
                                 .position(menu_at)
-                                .child(self.model_menu(t, cx, wide, self.height - f32::from(menu_at.y) - 16.)),
+                                .snap_to_window_with_margin(px(MARGIN))
+                                .child(self.model_menu(t, cx, wide, menu_room)),
                         ))
                     }),
             )
@@ -1723,8 +1743,7 @@ impl MainView {
         let active_family = self.menu_family.unwrap_or_else(|| selected.family());
         let cohere_supported = cohere::supported();
 
-        const CHROME_HEIGHT: f32 = 82.;
-        let max_list_h = (room - CHROME_HEIGHT).clamp(160., 520.);
+        let max_list_h = (room - MENU_CHROME_H).clamp(160., 520.);
         let min_list_h = 196.0_f32.min(max_list_h);
 
         let mut tabs = div()
@@ -2129,12 +2148,36 @@ impl MainView {
         let mut models = vox.download_queue.iter().copied().chain(failed).chain(available).peekable();
         models.peek()?;
 
-        let fallback = matches!(
-            vox.downloads.get(&speech),
-            Some(DownloadState::Working(_) | DownloadState::Queued)
-        )
-        .then(|| vox.active_model().filter(|model| *model != selected))
-        .flatten();
+        // While a chosen local model is missing, say what stands in for it.
+        let groq_ready = vox.settings.fallback && matches!(vox.groq, GroqKey::Saved(_));
+        let mut stand_ins = Vec::new();
+        if vox.settings.avenue == Avenue::Local {
+            match vox.active_model() {
+                Some(model) if model != selected => stand_ins.push(stand_in(
+                    t,
+                    "Transcribing with",
+                    family_icon(model.family()),
+                    models::spec(model).name().to_string(),
+                    "for now.",
+                )),
+                Some(_) => {}
+                None if groq_ready => stand_ins.push(stand_in(
+                    t,
+                    "Transcribing with",
+                    Icon::OpenAi,
+                    "Whisper Large v3 Turbo".into(),
+                    "on Groq for now.",
+                )),
+                None => stand_ins.push(stand_in_text(t, "Can't transcribe until a speech model is downloaded.")),
+            }
+            if vox.settings.tidy && !vox.local.can_tidy() {
+                stand_ins.push(if groq_ready {
+                    stand_in(t, "Cleaning up with", Icon::Qwen, "Qwen 3.8 27B".into(), "on Groq for now.")
+                } else {
+                    stand_in_text(t, "Typing transcripts as heard until S1-mini is downloaded.")
+                });
+            }
+        }
         let mut panel = div()
             .flex()
             .flex_col()
@@ -2149,28 +2192,17 @@ impl MainView {
                     .child("Model downloads"),
             );
         panel = panel.children(models.map(|model| self.model_download_row(t, cx, model)));
-        if let Some(model) = fallback {
+        if !stand_ins.is_empty() {
             panel = panel.child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(5.))
+                    .flex_col()
+                    .gap(px(4.))
                     .border_t_1()
                     .border_color(t.line)
                     .pt(px(8.))
                     .pb(px(3.))
-                    .text_size(px(12.))
-                    .text_color(t.soft)
-                    .child(Icon::Info.render(13., t.soft))
-                    .child("Transcribing with")
-                    .child(family_icon(model.family()).render(13., t.ink))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.ink)
-                            .child(models::spec(model).name()),
-                    )
-                    .child("for now."),
+                    .children(stand_ins),
             );
         }
         Some(panel)
@@ -2975,6 +3007,28 @@ fn avenue_icon(avenue: Avenue) -> Icon {
         Avenue::Cloud => Icon::Groq,
         Avenue::Local => Icon::Monitor,
     }
+}
+
+/// The model menu's tabs and hardware footer, around its scrolling list.
+const MENU_CHROME_H: f32 = 82.;
+
+/// "Transcribing with [icon] **Model** for now." under the downloads.
+fn stand_in(t: &Theme, lead: &'static str, icon: Icon, name: String, tail: &'static str) -> Div {
+    stand_in_text(t, lead)
+        .child(icon.render(13., t.ink))
+        .child(div().font_weight(FontWeight::BOLD).text_color(t.ink).child(name))
+        .child(tail)
+}
+
+fn stand_in_text(t: &Theme, text: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_size(px(12.))
+        .text_color(t.soft)
+        .child(Icon::Info.render(13., t.soft))
+        .child(text)
 }
 
 fn family_icon(family: Family) -> Icon {

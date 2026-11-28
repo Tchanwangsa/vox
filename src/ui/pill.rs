@@ -779,7 +779,7 @@ impl Render for Pill {
                         pill = pill.child(self.action_button(
                             "pill-fix-groq",
                             "Fix Groq key",
-                            PillAction::OpenGroqSettings,
+                            PillAction::OpenEngine,
                         ));
                     } else if *needs_accessibility {
                         pill = pill.child(self.action_button(
@@ -883,7 +883,7 @@ impl Render for Pill {
                     let text = match action {
                         PillAction::OpenMicSettings => "Allow in Settings",
                         PillAction::OpenAccessibilitySettings => "Allow pasting",
-                        PillAction::OpenGroqSettings => "Open Engine",
+                        PillAction::OpenEngine => "Open Engine",
                     };
                     pill = pill.child(self.action_button("pill-error-action", text, action));
                 }

@@ -17,11 +17,67 @@ const MAX_TOKENS: u32 = 900;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-pub const REJECTED_KEY: &str = "Groq key rejected";
+/// Why Groq refused a key. Groq answers both with a `401` and the message
+/// "Invalid API Key"; only the body's `error.code` tells them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyProblem {
+    /// `expired_api_key`
+    Expired,
+    /// `invalid_api_key`, or any other refusal: deleted, revoked or mistyped.
+    Unknown,
+}
+
+impl KeyProblem {
+    fn from_body(body: &str) -> Self {
+        let code = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_owned));
+        match code.as_deref() {
+            Some("expired_api_key") => Self::Expired,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// For the pill.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Expired => "Your Groq key has expired",
+            Self::Unknown => "Groq doesn't recognise your key",
+        }
+    }
+
+    /// The Engine page's heading, after the masked key.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::Unknown => "not recognised",
+        }
+    }
+
+    /// What to do about it.
+    pub fn advice(self) -> &'static str {
+        match self {
+            Self::Expired => {
+                "Groq says this key has expired. Create a new one at console.groq.com/keys, copy it, then choose Replace key."
+            }
+            Self::Unknown => {
+                "Groq has no record of this key. It may have been deleted, or only part of it was copied. Create a new one at console.groq.com/keys, copy it, then choose Replace key."
+            }
+        }
+    }
+
+    /// When a key being saved is refused.
+    pub fn on_paste(self) -> &'static str {
+        match self {
+            Self::Expired => "That key has expired. Create a new one at console.groq.com/keys.",
+            Self::Unknown => "Groq doesn't recognise that key. Check you copied all of it.",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
-    RejectedKey,
+    RejectedKey(KeyProblem),
     RateLimited { message: String, reading: Reading },
     Other(String),
 }
@@ -29,7 +85,7 @@ pub enum Error {
 impl Error {
     pub fn message(&self) -> &str {
         match self {
-            Self::RejectedKey => REJECTED_KEY,
+            Self::RejectedKey(problem) => problem.short(),
             Self::RateLimited { message, .. } => message,
             Self::Other(message) => message,
         }
@@ -154,7 +210,7 @@ pub fn check(key: &str) -> Result<(), Error> {
         .call();
     match request(sent)? {
         response if response.status() == 200 => Ok(()),
-        response => Err(refusal(response.status())),
+        response => Err(refusal(response.status(), "")),
     }
 }
 
@@ -179,7 +235,9 @@ fn post(
             let message = reading.rate_limit_message();
             return Err(Error::RateLimited { message, reading });
         }
-        Err(ureq::Error::Status(status, _)) => return Err(refusal(status)),
+        Err(ureq::Error::Status(status, response)) => {
+            return Err(refusal(status, &response.into_string().unwrap_or_default()));
+        }
         Err(e) => {
             eprintln!("[vox] Groq connection: {e}");
             return Err(Error::Other("Can't reach Groq. Check your connection.".into()));
@@ -209,7 +267,9 @@ fn extract_headers(response: &ureq::Response) -> Vec<(String, String)> {
 fn request(sent: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, Error> {
     match sent {
         Ok(response) => Ok(response),
-        Err(ureq::Error::Status(status, _)) => Err(refusal(status)),
+        Err(ureq::Error::Status(status, response)) => {
+            Err(refusal(status, &response.into_string().unwrap_or_default()))
+        }
         Err(e) => {
             eprintln!("[vox] Groq connection: {e}");
             Err(Error::Other("Can't reach Groq. Check your connection.".into()))
@@ -217,9 +277,9 @@ fn request(sent: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, 
     }
 }
 
-fn refusal(status: u16) -> Error {
+fn refusal(status: u16, body: &str) -> Error {
     match status {
-        401 => Error::RejectedKey,
+        401 => Error::RejectedKey(KeyProblem::from_body(body)),
         403 => Error::Other("Groq denied access. Check your Groq project's permissions.".into()),
         429 => Error::Other("Groq rate limit reached. Try again soon.".into()),
         _ => Error::Other(format!("Groq error ({status}). Try again.")),
@@ -232,10 +292,20 @@ mod tests {
 
     #[test]
     fn only_authentication_failures_mark_the_key_rejected() {
-        assert_eq!(refusal(401), Error::RejectedKey);
+        assert!(matches!(refusal(401, ""), Error::RejectedKey(_)));
         for status in [400, 403, 429, 500] {
-            assert!(matches!(refusal(status), Error::Other(_)));
+            assert!(matches!(refusal(status, ""), Error::Other(_)));
         }
+    }
+
+    #[test]
+    fn expired_keys_are_told_apart_from_unknown_ones() {
+        // Groq's bodies, as sent on 2026-11-28.
+        let expired = r#"{"error":{"message":"Invalid API Key","type":"invalid_request_error","code":"expired_api_key"}}"#;
+        let invalid = r#"{"error":{"message":"Invalid API Key","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+        assert_eq!(refusal(401, expired), Error::RejectedKey(KeyProblem::Expired));
+        assert_eq!(refusal(401, invalid), Error::RejectedKey(KeyProblem::Unknown));
+        assert_eq!(refusal(401, "<html>"), Error::RejectedKey(KeyProblem::Unknown));
     }
 
     #[test]

@@ -61,7 +61,10 @@ pub(super) fn start(
         line.starts_with(b"whisper_init_state: compute buffer (decode)")
             || line.starts_with(b"main: processing ")
     })
-    .map_err(|e| transcription_error(e.to_string()))?;
+    .map_err(|e| {
+        eprintln!("[vox] Whisper: couldn't start {}: {e}", helper.display());
+        HELPER_BROKEN.to_string()
+    })?;
     let output = TranscriptFile(stem.with_extension("json"));
     Ok(Request { process, output })
 }
@@ -77,14 +80,18 @@ impl Request {
             if cancel.load(Ordering::Relaxed) {
                 "Cancelled".into()
             } else {
-                transcription_error(e.to_string())
+                eprintln!("[vox] Whisper: {e}");
+                GENERIC.to_string()
             }
         })?;
         // whisper-cli can exit successfully without a JSON file on bad input.
         if output.status.success()
             && let Ok(reply) = std::fs::read(&self.output.0)
         {
-            return parse(&String::from_utf8_lossy(&reply)).map_err(transcription_error);
+            return parse(&String::from_utf8_lossy(&reply)).map_err(|e| {
+                eprintln!("[vox] Whisper: {e}");
+                GENERIC.to_string()
+            });
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let lines = || {
@@ -98,13 +105,38 @@ impl Request {
             .find(|l| l.to_lowercase().contains("error"))
             .or_else(|| lines().next())
             .unwrap_or("whisper-cli wrote no transcript");
-        Err(transcription_error(detail.into()))
+        eprintln!("[vox] Whisper ({}): {detail}", output.status);
+        Err(explain(&stderr, output.status.code().is_none()).into())
     }
 }
 
-fn transcription_error(detail: String) -> String {
-    eprintln!("[vox] Whisper: {detail}");
-    "Whisper couldn't transcribe. Try again.".into()
+pub const MODEL_MISSING: &str = "Whisper model is missing. Check Engine.";
+pub const HELPER_MISSING: &str = "Whisper helper is missing. Check Engine.";
+const MODEL_DAMAGED: &str = "Whisper model is damaged. Redownload it in Engine.";
+const HELPER_BROKEN: &str = "Whisper couldn't start. Check Engine.";
+const OUT_OF_MEMORY: &str = "Not enough memory for Whisper. Close some apps.";
+const BAD_AUDIO: &str = "Whisper couldn't read the recording. Try again.";
+const CRASHED: &str = "Whisper stopped unexpectedly. Try again.";
+const GENERIC: &str = "Whisper couldn't transcribe. Try again.";
+
+/// A plain reason for the speaker, from whisper-cli's stderr. The raw text
+/// goes to the log; it is too technical for the pill.
+fn explain(stderr: &str, killed: bool) -> &'static str {
+    let log = stderr.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| log.contains(n));
+    if has(&["failed to open", "no such file"]) {
+        MODEL_MISSING
+    } else if has(&["bad magic", "invalid model", "failed to load model", "failed to initialize whisper context"]) {
+        MODEL_DAMAGED
+    } else if has(&["out of memory", "failed to allocate", "insufficient memory"]) {
+        OUT_OF_MEMORY
+    } else if has(&["failed to read", "wav", "audio data"]) && has(&["error", "failed"]) {
+        BAD_AUDIO
+    } else if killed {
+        CRASHED
+    } else {
+        GENERIC
+    }
 }
 
 /// `-oj`'s `transcription[].text`, joined. whisper-cli escapes only `"` and
@@ -154,6 +186,20 @@ fn non_speech(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_errors_read_plainly() {
+        let missing = "whisper_init_from_file_with_params_no_state: failed to open '/x/ggml.bin'\nerror: failed to initialize whisper context\n";
+        assert_eq!(explain(missing, false), MODEL_MISSING);
+        let damaged = "whisper_model_load: invalid model data (bad magic)\nerror: failed to initialize whisper context\n";
+        assert_eq!(explain(damaged, false), MODEL_DAMAGED);
+        let memory = "ggml_metal_buffer: failed to allocate buffer of size 1200 MiB\n";
+        assert_eq!(explain(memory, false), OUT_OF_MEMORY);
+        let audio = "error: failed to read audio data as wav (Unknown error)\n";
+        assert_eq!(explain(audio, false), BAD_AUDIO);
+        assert_eq!(explain("main: processing 'stdin'\n", true), CRASHED);
+        assert_eq!(explain("something new\n", false), GENERIC);
+    }
 
     #[test]
     fn markers_are_not_speech() {

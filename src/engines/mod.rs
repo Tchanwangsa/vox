@@ -35,8 +35,12 @@ impl Speech {
         match model.family() {
             Family::Cohere => cohere::start(model, language).map(Self::Cohere),
             Family::Whisper => {
-                let helper = local.whisper_cli.as_deref().ok_or("Whisper helper missing. Check Engine.")?;
-                whisper::start(helper, &whisper_path(model), local.vad.as_deref(), language)
+                let helper = local.whisper_cli.as_deref().ok_or(whisper::HELPER_MISSING)?;
+                let path = whisper_path(model);
+                if !path.is_file() {
+                    return Err(whisper::MODEL_MISSING.into());
+                }
+                whisper::start(helper, &path, local.vad.as_deref(), language)
                     .map(Self::Whisper)
             }
         }
@@ -121,8 +125,8 @@ impl Local {
     fn unavailable(&self, chosen: LocalModel) -> &'static str {
         match chosen.family() {
             Family::Cohere => "Set up Cohere in Engine",
-            Family::Whisper if self.whisper_cli.is_none() => "Whisper helper missing. Check Engine.",
-            Family::Whisper => "Whisper model missing. Check Engine.",
+            Family::Whisper if self.whisper_cli.is_none() => whisper::HELPER_MISSING,
+            Family::Whisper => whisper::MODEL_MISSING,
         }
     }
 
@@ -198,7 +202,7 @@ pub struct Outcome {
 pub struct Dictation {
     pub outcome: Result<Outcome, String>,
     /// A cloud step was refused because Groq no longer accepts the key.
-    pub groq_key_rejected: bool,
+    pub groq_key_rejected: Option<groq::KeyProblem>,
     /// Rate-limit readings captured from Groq steps (including `429`s, even
     /// if the dictation fell back to this Mac or failed).
     pub groq_usage: GroqUsage,
@@ -206,7 +210,7 @@ pub struct Dictation {
 
 struct GroqSession {
     key: Option<Result<String, groq::Error>>,
-    rejected: bool,
+    rejected: Option<groq::KeyProblem>,
     usage: GroqUsage,
 }
 
@@ -221,10 +225,10 @@ impl GroqSession {
         };
         match response {
             Ok(value) => Ok(value),
-            Err(groq::Error::RejectedKey) => {
-                self.key = Some(Err(groq::Error::RejectedKey));
-                self.rejected = true;
-                Err(groq::REJECTED_KEY.to_string())
+            Err(groq::Error::RejectedKey(problem)) => {
+                self.key = Some(Err(groq::Error::RejectedKey(problem)));
+                self.rejected = Some(problem);
+                Err(problem.short().to_string())
             }
             Err(groq::Error::RateLimited { message, reading }) => {
                 self.usage.record_reading(reading);
@@ -301,11 +305,11 @@ pub fn run(
     wav: &[u8],
     stage: &Arc<AtomicU8>,
     cancel: &AtomicBool,
-    groq_key_rejected: bool,
+    groq_key_rejected: Option<groq::KeyProblem>,
     preload: Option<Preload>,
 ) -> Dictation {
-    let key = groq_key_rejected.then_some(Err(groq::Error::RejectedKey));
-    let mut cloud = GroqSession { key, rejected: false, usage: GroqUsage::default() };
+    let key = groq_key_rejected.map(|problem| Err(groq::Error::RejectedKey(problem)));
+    let mut cloud = GroqSession { key, rejected: None, usage: GroqUsage::default() };
     let outcome = run_steps(settings, local, wav, stage, cancel, &mut cloud, preload);
     Dictation { outcome, groq_key_rejected: cloud.rejected, groq_usage: cloud.usage }
 }
@@ -427,16 +431,17 @@ mod tests {
     fn groq_is_skipped_for_later_steps_after_a_key_rejection() {
         let mut cloud = GroqSession {
             key: Some(Ok("gsk_test".into())),
-            rejected: false,
+            rejected: None,
             usage: GroqUsage::default(),
         };
         let result = cloud.request::<()>(|_| Err(groq::Error::Other("temporary".into())));
         assert_eq!(result, Err("temporary".into()));
-        assert!(!cloud.rejected);
+        assert!(cloud.rejected.is_none());
 
-        let result = cloud.request::<()>(|_| Err(groq::Error::RejectedKey));
-        assert_eq!(result, Err(groq::REJECTED_KEY.into()));
-        assert!(cloud.rejected);
+        let expired = groq::KeyProblem::Expired;
+        let result = cloud.request::<()>(|_| Err(groq::Error::RejectedKey(expired)));
+        assert_eq!(result, Err(expired.short().into()));
+        assert_eq!(cloud.rejected, Some(expired));
         assert!(cloud.request::<()>(|_| panic!("should not call Groq again")).is_err());
     }
 
@@ -444,7 +449,7 @@ mod tests {
     fn rate_limit_errors_record_their_reading_on_the_session() {
         let mut cloud = GroqSession {
             key: Some(Ok("gsk_test".into())),
-            rejected: false,
+            rejected: None,
             usage: GroqUsage::default(),
         };
         let reading = Reading::from_rate_limit(
@@ -459,7 +464,7 @@ mod tests {
             Err(groq::Error::RateLimited { message: message.clone(), reading: reading.clone() })
         });
         assert_eq!(result, Err(message));
-        assert!(!cloud.rejected);
+        assert!(cloud.rejected.is_none());
         let row = cloud.usage.row_for(groq_usage::Role::Cleanup, 10_000).unwrap();
         assert!(row.rate_limited);
         assert_eq!(row.metric, Some(groq_usage::Metric::TokensPerDay));
